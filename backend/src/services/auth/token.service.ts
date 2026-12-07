@@ -1,6 +1,5 @@
-
 import jwt from "jsonwebtoken";
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 
 const accessSecret = () => {
   if (!process.env.JWT_SECRET) {
@@ -23,9 +22,9 @@ export const generateAccessToken = (userId: string) =>
     { expiresIn: "15m" }
   );
 
-export const generateRefreshToken = (userId: string) =>
+export const generateRefreshToken = (userId: string, sessionId?: string) =>
   jwt.sign(
-    { sub: userId, type: "refresh" },
+    { sub: userId, type: "refresh", sid: sessionId ?? randomUUID() },
     refreshSecret(),
     { expiresIn: "7d" }
   );

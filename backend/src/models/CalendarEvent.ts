@@ -2,7 +2,7 @@ import mongoose, { Schema } from "mongoose";
 
 const calendarEventSchema = new Schema({
   userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
-  googleEventId: { type: String, required: true },
+  googleEventId: { type: String },
   title: { type: String, required: true },
   description: String,
   start: { type: Date, required: true },
@@ -12,5 +12,5 @@ const calendarEventSchema = new Schema({
   status: { type: String, enum: ["confirmed", "tentative", "cancelled"], default: "confirmed" }
 }, { timestamps: true });
 
-calendarEventSchema.index({ userId: 1, googleEventId: 1 }, { unique: true });
+calendarEventSchema.index({ userId: 1, googleEventId: 1 }, { unique: true, sparse: true });
 export default mongoose.models.CalendarEvent || mongoose.model("CalendarEvent", calendarEventSchema);

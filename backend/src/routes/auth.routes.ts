@@ -1,11 +1,12 @@
-
 import { Router } from "express";
 import {
   register,
   login,
   refresh,
   logout,
-  getProfile
+  getProfile,
+  updateProfile,
+  changePassword
 } from "../controllers/auth.controller.js";
 
 import { authenticate } from "../middleware/auth.middleware.js";
@@ -29,5 +30,7 @@ router.post("/login", authLimiter, login);
 router.post("/refresh", authLimiter, refresh);
 router.post("/logout", authenticate, logout);
 router.get("/me", authenticate, getProfile);
+router.patch("/me", authenticate, updateProfile);
+router.post("/change-password", authenticate, changePassword);
 
 export default router;

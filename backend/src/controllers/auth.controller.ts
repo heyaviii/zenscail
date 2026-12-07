@@ -1,14 +1,50 @@
-
 import type { Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import mongoose from "mongoose";
 import User from "../models/User.js";
+import RefreshSession from "../models/RefreshSession.js";
 import {
   generateAccessToken,
   generateRefreshToken,
   verifyRefreshToken,
   hashRefreshToken
 } from "../services/auth/token.service.js";
+
+const refreshCookieName = "zenscail_refresh";
+
+const setRefreshCookie = (res: Response, token: string) => {
+  res.cookie(refreshCookieName, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+    path: "/api/v1/auth",
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  });
+};
+
+const clearRefreshCookie = (res: Response) => {
+  res.clearCookie(refreshCookieName, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+    path: "/api/v1/auth"
+  });
+};
+
+const createRefreshSession = async (
+  userId: string,
+  refreshToken: string,
+  req: Request
+) => {
+  const payload = verifyRefreshToken(refreshToken);
+  await RefreshSession.create({
+    userId,
+    tokenHash: hashRefreshToken(refreshToken),
+    expiresAt: new Date((payload.exp ?? 0) * 1000),
+    userAgent: req.get("user-agent")?.slice(0, 500),
+    ipAddress: req.ip
+  });
+};
 
 export const register = async (req: Request, res: Response) => {
   try {
@@ -52,9 +88,12 @@ export const register = async (req: Request, res: Response) => {
       name: String(name).trim(),
       email: normalizedEmail,
       passwordHash,
-      refreshTokenHash: hashRefreshToken(refreshToken),
       authProvider: "local"
     });
+
+    await createRefreshSession(userId.toString(), refreshToken, req);
+
+    setRefreshCookie(res, refreshToken);
 
     return res.status(201).json({
       success: true,
@@ -65,8 +104,7 @@ export const register = async (req: Request, res: Response) => {
           name: user.name,
           email: user.email
         },
-        accessToken,
-        refreshToken
+        accessToken
       }
     });
   } catch (error) {
@@ -122,10 +160,9 @@ export const login = async (req: Request, res: Response) => {
     const accessToken = generateAccessToken(user._id.toString());
     const refreshToken = generateRefreshToken(user._id.toString());
 
-    await User.updateOne(
-      { _id: user._id },
-      { $set: { refreshTokenHash: hashRefreshToken(refreshToken) } }
-    );
+    await createRefreshSession(user._id.toString(), refreshToken, req);
+
+    setRefreshCookie(res, refreshToken);
 
     return res.json({
       success: true,
@@ -136,8 +173,7 @@ export const login = async (req: Request, res: Response) => {
           name: user.name,
           email: user.email
         },
-        accessToken,
-        refreshToken
+        accessToken
       }
     });
   } catch (error) {
@@ -151,80 +187,70 @@ export const login = async (req: Request, res: Response) => {
 
 export const refresh = async (req: Request, res: Response) => {
   try {
-    const { refreshToken } = req.body;
+    const refreshToken = req.cookies?.[refreshCookieName] as string | undefined;
 
-    if (!refreshToken || typeof refreshToken !== "string") {
-      return res.status(400).json({
-        success: false,
-        message: "Refresh token is required"
-      });
+    if (!refreshToken) {
+      return res.status(401).json({ success: false, message: "Refresh session is required" });
     }
 
     const payload = verifyRefreshToken(refreshToken);
 
     if (!payload.sub || payload.type !== "refresh") {
-      return res.status(401).json({
-        success: false,
-        message: "Invalid refresh token"
-      });
+      return res.status(401).json({ success: false, message: "Invalid refresh token" });
     }
 
-    const newRefreshToken = generateRefreshToken(payload.sub);
+    const newRefreshToken = generateRefreshToken(payload.sub, payload.sid);
     const newAccessToken = generateAccessToken(payload.sub);
+    const payloadExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
-    const user = await User.findOneAndUpdate(
+    const session = await RefreshSession.findOneAndUpdate(
       {
-        _id: payload.sub,
-        refreshTokenHash: hashRefreshToken(refreshToken),
-        status: "active"
+        userId: payload.sub,
+        tokenHash: hashRefreshToken(refreshToken),
+        revokedAt: null,
+        expiresAt: { $gt: new Date() }
       },
       {
         $set: {
-          refreshTokenHash: hashRefreshToken(newRefreshToken)
+          tokenHash: hashRefreshToken(newRefreshToken),
+          expiresAt: payloadExpiresAt
         }
       },
       { new: true }
     );
 
-    if (!user) {
-      return res.status(401).json({
-        success: false,
-        message: "Refresh token is invalid, expired or already used"
-      });
+    if (!session) {
+      return res.status(401).json({ success: false, message: "Refresh token is invalid, expired or already used" });
     }
+
+    setRefreshCookie(res, newRefreshToken);
 
     return res.json({
       success: true,
       message: "Tokens refreshed successfully",
-      data: {
-        accessToken: newAccessToken,
-        refreshToken: newRefreshToken
-      }
+      data: { accessToken: newAccessToken }
     });
   } catch {
-    return res.status(401).json({
-      success: false,
-      message: "Invalid or expired refresh token"
-    });
+    return res.status(401).json({ success: false, message: "Invalid or expired refresh token" });
   }
 };
 
 export const logout = async (req: Request, res: Response) => {
   try {
-    await User.findByIdAndUpdate(
-      req.userId,
-      { $unset: { refreshTokenHash: 1 } }
-    );
+    const refreshToken = req.cookies?.[refreshCookieName] as string | undefined;
 
-    return res.json({
-      success: true,
-      message: "Logged out successfully"
-    });
+    if (refreshToken) {
+      await RefreshSession.updateOne(
+        { tokenHash: hashRefreshToken(refreshToken), revokedAt: null },
+        { $set: { revokedAt: new Date() } }
+      );
+    }
+
+    clearRefreshCookie(res);
+
+    return res.json({ success: true, message: "Logged out successfully" });
   } catch {
-    return res.status(500).json({
-      success: false,
-      message: "Unable to logout"
-    });
+    return res.status(500).json({ success: false, message: "Unable to logout" });
   }
 };
 
@@ -250,5 +276,47 @@ export const getProfile = async (req: Request, res: Response) => {
       success: false,
       message: "Unable to fetch profile"
     });
+  }
+};
+
+export const updateProfile = async (req: Request, res: Response) => {
+  try {
+    const update: Record<string, unknown> = {};
+    if (typeof req.body.name === "string" && req.body.name.trim()) update.name = req.body.name.trim();
+    if (typeof req.body.avatar === "string") update.avatar = req.body.avatar;
+    if (req.body.preferences && typeof req.body.preferences === "object") {
+      const preferences = req.body.preferences as Record<string, unknown>;
+      if (typeof preferences.timezone === "string") update["preferences.timezone"] = preferences.timezone;
+      if (["light", "dark", "system"].includes(String(preferences.theme))) update["preferences.theme"] = preferences.theme;
+    }
+    const user = await User.findByIdAndUpdate(req.userId, { $set: update }, { new: true, runValidators: true }).select("name email avatar role preferences createdAt");
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    return res.json({ success: true, data: { user } });
+  } catch {
+    return res.status(500).json({ success: false, message: "Unable to update profile" });
+  }
+};
+
+export const changePassword = async (req: Request, res: Response) => {
+  try {
+    const { currentPassword, newPassword } = req.body;
+    if (typeof currentPassword !== "string" || typeof newPassword !== "string") {
+      return res.status(400).json({ success: false, message: "Current and new passwords are required" });
+    }
+    if (newPassword.length < 8) return res.status(400).json({ success: false, message: "New password must contain at least 8 characters" });
+
+    const user = await User.findById(req.userId).select("+passwordHash");
+    if (!user?.passwordHash) return res.status(400).json({ success: false, message: "Password change is unavailable for this account" });
+    if (!(await bcrypt.compare(currentPassword, user.passwordHash))) {
+      return res.status(401).json({ success: false, message: "Current password is incorrect" });
+    }
+
+    user.passwordHash = await bcrypt.hash(newPassword, 12);
+    await user.save();
+    await RefreshSession.updateMany({ userId: req.userId, revokedAt: null }, { $set: { revokedAt: new Date() } });
+    clearRefreshCookie(res);
+    return res.json({ success: true, message: "Password changed. Please log in again." });
+  } catch {
+    return res.status(500).json({ success: false, message: "Unable to change password" });
   }
 };
